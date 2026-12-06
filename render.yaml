@@ -1,0 +1,22 @@
+# Blueprint for a free Render web service that runs Lumen's Node/Nitro server.
+# Does not deploy by itself: Peka has to sign up, connect the repo and create
+# the service. autoDeployTrigger is off so a merge to main will not publish until he
+# clicks Manual Deploy (or turns auto-deploy on).
+#
+# Secrets (XAI_API_KEY, DATABASE_URL, Stripe, Better Auth, …) must be set in
+# the Render dashboard, never in this file.
+services:
+  - type: web
+    name: lumen
+    runtime: node
+    plan: free
+    autoDeployTrigger: "off"
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NITRO_PRESET
+        value: render_com
+      - key: NODE_VERSION
+        value: "22"
+      - key: HOST
+        value: "0.0.0.0"

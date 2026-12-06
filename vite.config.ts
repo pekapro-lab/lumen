@@ -179,7 +179,12 @@ export default defineConfig(({ command, isPreview }) => ({
     ...(command === "build" || isPreview
       ? [
           nitro({
-            preset: "vercel",
+            // GitHub Pages CI sets GH_PAGES_BASE and still expects the Vercel
+            // static output at .vercel/output/static. A real host needs a Node
+            // server so POST /_serverFn works (Pages returns 405).
+            preset: ghPagesBase
+              ? "vercel"
+              : process.env.NITRO_PRESET || "render_com",
             // Auto-registers server/middleware/* (the PWA install page +
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.

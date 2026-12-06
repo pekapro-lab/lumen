@@ -24,3 +24,24 @@ No van en el repo. En el hosting:
 ```bash
 npm run build
 ```
+
+
+## Despliegue (Render, gratuito)
+
+GitHub Pages solo sirve el estático: las funciones de servidor (`/_serverFn`) responden 405. El build normal (sin `GH_PAGES_BASE`) genera un servidor Node con el preset Nitro `render_com`.
+
+No se publica solo. Cuando quieras desplegar:
+
+1. Crea una cuenta gratuita en [Render](https://render.com) (plan Hobby, servicio Web Free). No hace falta tarjeta si te quedas en el cupo.
+2. New → Blueprint (o Web Service) y conecta el repo `pekapro-lab/lumen`. Elige la rama que tenga este `render.yaml`.
+3. En el dashboard, añade las variables (nunca al repo):
+   - `XAI_API_KEY` — generación de imagen, vídeo y voz (API de xAI, de pago; sin ella el estudio carga pero no genera)
+   - `DATABASE_URL` — Postgres persistente. Recomendado: [Neon](https://neon.tech) (plan gratuito, 1 GB). Si no está, usa PGLite en memoria y se borra al dormir el servicio (~15 min sin tráfico). No uses el Postgres gratuito de Render: caduca a los 30 días.
+   - `STRIPE_SECRET_KEY` y `STRIPE_WEBHOOK_SECRET` — solo si quieres cobrar pases
+   - `BETTER_AUTH_SECRET` y `BETTER_AUTH_URL` (la URL pública `https://….onrender.com`) — si activas el login. El login federado (Google/X) también necesita `GROK_AUTH_CLIENT_ID` y `GROK_AUTH_CLIENT_SECRET` del broker de Grok; si no los tienes, deja `VITE_AUTH_ENABLED=false`.
+4. Lanza un **Manual Deploy**. `autoDeployTrigger` está en `off` a propósito.
+5. En Stripe, el webhook debe apuntar a `https://TU-SERVICIO.onrender.com/api/stripe/webhook`.
+
+Límites del plan gratuito de Render (pueden cambiar): el servicio se duerme a los 15 min sin tráfico y tarda ~1 min en despertar; 750 horas/mes; 0,1 CPU / 512 MB; 5 GB de tráfico de salida al mes en el workspace Hobby. Si pasas de 5 GB y no hay tarjeta, Render apaga el servicio hasta el mes siguiente.
+
+GitHub Pages se puede dejar mientras tanto (la UI estática seguirá en `pekapro-lab.github.io/lumen/`, sin funciones de servidor). Cuando el servicio en Render vaya bien, se puede apagar el workflow `pages.yml` y Pages.
