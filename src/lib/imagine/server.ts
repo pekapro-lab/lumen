@@ -84,6 +84,9 @@ async function denyUnpaid(
 
 function friendlyError(status: number, body: string): string {
   const lower = body.toLowerCase();
+  if (lower.includes("incorrect api key") || lower.includes("invalid api key") || lower.includes("api key")) {
+    return "La clave de xAI no es válida. Revisa XAI_API_KEY en el hosting.";
+  }
   if (
     lower.includes("spending-limit") ||
     lower.includes("out of credits") ||
@@ -130,6 +133,7 @@ function friendlyError(status: number, body: string): string {
 
 async function readError(res: Response): Promise<string> {
   const raw = await res.text().catch(() => "");
+  console.error(`[xai] ${res.status} ${res.url} ${raw.slice(0, 600)}`);
   try {
     const parsed = JSON.parse(raw) as {
       error?: { message?: string; code?: string } | string;
