@@ -3,8 +3,15 @@
 # the service. autoDeployTrigger is off so a merge to main will not publish until he
 # clicks Manual Deploy (or turns auto-deploy on).
 #
-# Secrets (XAI_API_KEY, DATABASE_URL, Stripe, Better Auth, …) must be set in
-# the Render dashboard, never in this file.
+# Secrets must be set in the Render dashboard, never in this file:
+#   SITE_PASSWORD          required in production (fail-closed if missing)
+#   ALLOWED_EMAILS         comma-separated; empty rejects all new accounts
+#   DAILY_GENERATION_LIMIT default 20 (image+video+text, Europe/Madrid day)
+#   DAILY_VIDEO_LIMIT      default 5 (video is more expensive)
+#   XAI_API_KEY            paid xAI credit
+#   DATABASE_URL           Neon recommended so the daily cap survives sleep
+#   STRIPE_* / BETTER_AUTH_* / GROK_AUTH_*  optional
+#
 services:
   - type: web
     name: lumen
