@@ -2,8 +2,9 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { parseShotPayload } from "./shots";
 import type { AiResult, ShotSuggestion } from "./types";
+import { withGenerationQuota } from "./quota.server";
+import { xaiApi, xaiKey } from "./xai";
 
-const XAI = "https://api.x.ai/v1";
 const VIDEO_V15 = "grok-imagine-video-1.5";
 const VIDEO_CLASSIC = "grok-imagine-video";
 
@@ -66,18 +67,16 @@ const shotsInput = z.object({
   kind: z.enum(["image", "video"]).optional(),
 });
 
-function apiKey(): string | undefined {
-  const v = process.env["XAI_API_KEY"]?.trim();
-  return v || undefined;
-}
-
 async function denyUnpaid(
-  pass: {
-    sessionId: string;
-    paidUntil: number;
-    planId: string;
-    token: string;
-  } | null | undefined,
+  pass:
+    | {
+        sessionId: string;
+        paidUntil: number;
+        planId: string;
+        token: string;
+      }
+    | null
+    | undefined,
 ): Promise<string | null> {
   const { denyIfUnpaid } = await import("@/lib/pay/stripe.server");
   return denyIfUnpaid(pass ?? null);
@@ -177,7 +176,7 @@ function videoUrlFrom(json: {
 
 export const getAiStatus = createServerFn({ method: "POST" }).handler(
   async (): Promise<{ available: boolean }> => {
-    return { available: Boolean(apiKey()) };
+    return { available: Boolean(xaiKey()) };
   },
 );
 
@@ -186,62 +185,64 @@ export const generateImage = createServerFn({ method: "POST" })
   .handler(async ({ data }): Promise<AiResult<{ dataUrl: string }>> => {
     const unpaid = await denyUnpaid(data.pass);
     if (unpaid) return { ok: false, error: unpaid };
-    const key = apiKey();
+    const key = xaiKey();
     if (!key) return { ok: false, error: "La IA no está disponible ahora." };
 
-    // La calidad solo elige el modelo; la resolución se pide tal cual (4K = 2K de la API + ampliado
-    // x2 en el cliente, porque la API no pasa de 2K). Rápida/Alta nunca pisan la resolución.
-    const apiResolution = data.resolution === "1080" ? "1k" : "2k";
-    const hasRef = Boolean(data.referenceDataUrl && data.referenceDataUrl.startsWith("data:"));
-    const endpoint = hasRef ? `${XAI}/images/edits` : `${XAI}/images/generations`;
-    const model = data.quality === "quality" ? "grok-imagine-image-2.0" : "grok-imagine-image";
+    return withGenerationQuota("image", async () => {
+      // La calidad solo elige el modelo; la resolución se pide tal cual (4K = 2K de la API + ampliado
+      // x2 en el cliente, porque la API no pasa de 2K). Rápida/Alta nunca pisan la resolución.
+      const apiResolution = data.resolution === "1080" ? "1k" : "2k";
+      const hasRef = Boolean(data.referenceDataUrl && data.referenceDataUrl.startsWith("data:"));
+      const endpoint = hasRef ? `${xaiApi()}/images/edits` : `${xaiApi()}/images/generations`;
+      const model = data.quality === "quality" ? "grok-imagine-image-2.0" : "grok-imagine-image";
 
-    const post = async () => {
-      const body: Record<string, unknown> = {
-        model,
-        prompt: data.prompt,
-        n: 1,
-        resolution: apiResolution,
-        aspect_ratio: data.aspectRatio,
+      const post = async () => {
+        const body: Record<string, unknown> = {
+          model,
+          prompt: data.prompt,
+          n: 1,
+          resolution: apiResolution,
+          aspect_ratio: data.aspectRatio,
+        };
+        if (data.quality === "quality") body.quality = "medium";
+        if (hasRef) {
+          body.image = { url: data.referenceDataUrl, type: "image_url" };
+        }
+        return fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${key}`,
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(150_000),
+        });
       };
-      if (data.quality === "quality") body.quality = "medium";
-      if (hasRef) {
-        body.image = { url: data.referenceDataUrl, type: "image_url" };
+
+      let res: Response;
+      try {
+        res = await post();
+      } catch {
+        return { ok: false, error: "Tiempo de espera agotado. Inténtalo de nuevo." };
       }
-      return fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(150_000),
-      });
-    };
 
-    let res: Response;
-    try {
-      res = await post();
-    } catch {
-      return { ok: false, error: "Tiempo de espera agotado. Inténtalo de nuevo." };
-    }
+      if (!res.ok) return { ok: false, error: await readError(res) };
 
-    if (!res.ok) return { ok: false, error: await readError(res) };
+      const json = (await res.json()) as {
+        data?: { url?: string; b64_json?: string }[];
+        url?: string;
+      };
+      const first = json.data?.[0];
+      if (first?.b64_json) {
+        return { ok: true, dataUrl: `data:image/jpeg;base64,${first.b64_json}` };
+      }
+      const url = first?.url ?? json.url;
+      if (!url) return { ok: false, error: "La IA no devolvió una imagen." };
 
-    const json = (await res.json()) as {
-      data?: { url?: string; b64_json?: string }[];
-      url?: string;
-    };
-    const first = json.data?.[0];
-    if (first?.b64_json) {
-      return { ok: true, dataUrl: `data:image/jpeg;base64,${first.b64_json}` };
-    }
-    const url = first?.url ?? json.url;
-    if (!url) return { ok: false, error: "La IA no devolvió una imagen." };
-
-    const dataUrl = await toDataUrl(url, "image/jpeg", 45_000);
-    if (dataUrl) return { ok: true, dataUrl };
-    return { ok: true, dataUrl: url };
+      const dataUrl = await toDataUrl(url, "image/jpeg", 45_000);
+      if (dataUrl) return { ok: true, dataUrl };
+      return { ok: true, dataUrl: url };
+    });
   });
 
 export const startVideo = createServerFn({ method: "POST" })
@@ -249,84 +250,92 @@ export const startVideo = createServerFn({ method: "POST" })
   .handler(async ({ data }): Promise<AiResult<{ requestId: string }>> => {
     const unpaid = await denyUnpaid(data.pass);
     if (unpaid) return { ok: false, error: unpaid };
-    const key = apiKey();
+    const key = xaiKey();
     if (!key) return { ok: false, error: "La IA no está disponible ahora." };
 
-    const hasFirst = Boolean(data.referenceDataUrl?.startsWith("data:") || data.referenceDataUrl?.startsWith("http"));
-    const hasLast = Boolean(data.lastFrameDataUrl?.startsWith("data:") || data.lastFrameDataUrl?.startsWith("http"));
-    const resolution =
-      (hasLast || Boolean(data.referenceDataUrl && data.lastFrameDataUrl)) && data.resolution === "1080p"
-        ? "720p"
-        : data.resolution;
+    return withGenerationQuota("video", async () => {
+      const hasFirst = Boolean(
+        data.referenceDataUrl?.startsWith("data:") || data.referenceDataUrl?.startsWith("http"),
+      );
+      const hasLast = Boolean(
+        data.lastFrameDataUrl?.startsWith("data:") || data.lastFrameDataUrl?.startsWith("http"),
+      );
+      const resolution =
+        (hasLast || Boolean(data.referenceDataUrl && data.lastFrameDataUrl)) &&
+        data.resolution === "1080p"
+          ? "720p"
+          : data.resolution;
 
-    const base: Record<string, unknown> = {
-      prompt: data.prompt,
-      duration: data.duration,
-      aspect_ratio: data.aspectRatio,
-      resolution,
-    };
-    if (hasFirst) base.image = { url: data.referenceDataUrl };
-    if (hasLast) base.last_frame = { url: data.lastFrameDataUrl };
+      const base: Record<string, unknown> = {
+        prompt: data.prompt,
+        duration: data.duration,
+        aspect_ratio: data.aspectRatio,
+        resolution,
+      };
+      if (hasFirst) base.image = { url: data.referenceDataUrl };
+      if (hasLast) base.last_frame = { url: data.lastFrameDataUrl };
 
-    // El modelo 1.5 respeta duración, resolución y sonido tal cual. El clásico no tiene sonido, así
-    // que solo se usa como reserva cuando se pidió Silencio.
-    const classicOk = !hasLast && data.duration <= 10 && resolution !== "1080p" && !data.generateAudio;
-    const attempts: Array<{ model: string; extra: Record<string, unknown> }> = [
-      { model: VIDEO_V15, extra: { generate_audio: data.generateAudio } },
-    ];
-    if (classicOk) attempts.push({ model: VIDEO_CLASSIC, extra: {} });
+      // El modelo 1.5 respeta duración, resolución y sonido tal cual. El clásico no tiene sonido, así
+      // que solo se usa como reserva cuando se pidió Silencio.
+      const classicOk =
+        !hasLast && data.duration <= 10 && resolution !== "1080p" && !data.generateAudio;
+      const attempts: Array<{ model: string; extra: Record<string, unknown> }> = [
+        { model: VIDEO_V15, extra: { generate_audio: data.generateAudio } },
+      ];
+      if (classicOk) attempts.push({ model: VIDEO_CLASSIC, extra: {} });
 
-    let lastError = "No se pudo iniciar el vídeo.";
-    for (let i = 0; i < attempts.length; i++) {
-      const attempt = attempts[i]!;
-      const post = () =>
-        fetch(`${XAI}/videos/generations`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${key}`,
-          },
-          body: JSON.stringify({ ...base, model: attempt.model, ...attempt.extra }),
-          signal: AbortSignal.timeout(45_000),
-        });
+      let lastError = "No se pudo iniciar el vídeo.";
+      for (let i = 0; i < attempts.length; i++) {
+        const attempt = attempts[i]!;
+        const post = () =>
+          fetch(`${xaiApi()}/videos/generations`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${key}`,
+            },
+            body: JSON.stringify({ ...base, model: attempt.model, ...attempt.extra }),
+            signal: AbortSignal.timeout(45_000),
+          });
 
-      let res: Response;
-      try {
-        res = await post();
-        if (res.status === 429 || res.status === 503) {
-          await new Promise((r) => setTimeout(r, 1600));
+        let res: Response;
+        try {
           res = await post();
+          if (res.status === 429 || res.status === 503) {
+            await new Promise((r) => setTimeout(r, 1600));
+            res = await post();
+          }
+        } catch {
+          lastError = "Tiempo de espera agotado. Inténtalo de nuevo.";
+          continue;
         }
-      } catch {
-        lastError = "Tiempo de espera agotado. Inténtalo de nuevo.";
-        continue;
+
+        if (res.ok) {
+          const json = (await res.json()) as { request_id?: string; id?: string };
+          const requestId = json.request_id ?? json.id;
+          if (requestId) return { ok: true, requestId };
+          lastError = "No se pudo iniciar el vídeo.";
+          continue;
+        }
+
+        lastError = await readError(res);
+        if (res.status === 400 || res.status === 404 || res.status === 422) continue;
+        return { ok: false, error: lastError };
       }
 
-      if (res.ok) {
-        const json = (await res.json()) as { request_id?: string; id?: string };
-        const requestId = json.request_id ?? json.id;
-        if (requestId) return { ok: true, requestId };
-        lastError = "No se pudo iniciar el vídeo.";
-        continue;
-      }
-
-      lastError = await readError(res);
-      if (res.status === 400 || res.status === 404 || res.status === 422) continue;
       return { ok: false, error: lastError };
-    }
-
-    return { ok: false, error: lastError };
+    });
   });
 
 export const startExtend = createServerFn({ method: "POST" })
   .validator((input) => extendInput.parse(input))
-  .handler(
-    async ({ data }): Promise<AiResult<{ requestId: string; addedSeconds: number }>> => {
-      const unpaid = await denyUnpaid(data.pass);
-      if (unpaid) return { ok: false, error: unpaid };
-      const key = apiKey();
-      if (!key) return { ok: false, error: "La IA no está disponible ahora." };
+  .handler(async ({ data }): Promise<AiResult<{ requestId: string; addedSeconds: number }>> => {
+    const unpaid = await denyUnpaid(data.pass);
+    if (unpaid) return { ok: false, error: unpaid };
+    const key = xaiKey();
+    if (!key) return { ok: false, error: "La IA no está disponible ahora." };
 
+    return withGenerationQuota("video", async () => {
       const videoUrl =
         data.videoDataUrl.startsWith("data:") || data.videoDataUrl.startsWith("http")
           ? data.videoDataUrl
@@ -339,7 +348,7 @@ export const startExtend = createServerFn({ method: "POST" })
 
       for (const model of models) {
         const post = (duration: number) =>
-          fetch(`${XAI}/videos/extensions`, {
+          fetch(`${xaiApi()}/videos/extensions`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -380,82 +389,88 @@ export const startExtend = createServerFn({ method: "POST" })
       }
 
       return { ok: false, error: lastError };
-    },
-  );
+    });
+  });
 
 export const startRestore = createServerFn({ method: "POST" })
   .validator((input) => restoreInput.parse(input))
-  .handler(async ({ data }): Promise<AiResult<{ requestId: string; resolution: "480p" | "720p" | "1080p" }>> => {
-    const unpaid = await denyUnpaid(data.pass);
-    if (unpaid) return { ok: false, error: unpaid };
-    const key = apiKey();
-    if (!key) return { ok: false, error: "La IA no está disponible ahora." };
+  .handler(
+    async ({
+      data,
+    }): Promise<AiResult<{ requestId: string; resolution: "480p" | "720p" | "1080p" }>> => {
+      const unpaid = await denyUnpaid(data.pass);
+      if (unpaid) return { ok: false, error: unpaid };
+      const key = xaiKey();
+      if (!key) return { ok: false, error: "La IA no está disponible ahora." };
 
-    const videoUrl =
-      data.videoDataUrl.startsWith("data:") || data.videoDataUrl.startsWith("http")
-        ? data.videoDataUrl
-        : null;
-    if (!videoUrl) return { ok: false, error: "El clip no se puede restaurar." };
+      return withGenerationQuota("video", async () => {
+        const videoUrl =
+          data.videoDataUrl.startsWith("data:") || data.videoDataUrl.startsWith("http")
+            ? data.videoDataUrl
+            : null;
+        if (!videoUrl) return { ok: false, error: "El clip no se puede restaurar." };
 
-    const attempts: Array<{ model: string; extra: Record<string, unknown> }> = [
-      { model: VIDEO_V15, extra: { resolution: data.resolution } },
-      { model: VIDEO_V15, extra: {} },
-      { model: VIDEO_CLASSIC, extra: {} },
-    ];
+        const attempts: Array<{ model: string; extra: Record<string, unknown> }> = [
+          { model: VIDEO_V15, extra: { resolution: data.resolution } },
+          { model: VIDEO_V15, extra: {} },
+          { model: VIDEO_CLASSIC, extra: {} },
+        ];
 
-    let lastError = "No se pudo restaurar el vídeo.";
-    for (const attempt of attempts) {
-      const post = () =>
-        fetch(`${XAI}/videos/edits`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${key}`,
-          },
-          body: JSON.stringify({
-            model: attempt.model,
-            prompt: data.prompt,
-            video: { url: videoUrl },
-            ...attempt.extra,
-          }),
-          signal: AbortSignal.timeout(90_000),
-        });
+        let lastError = "No se pudo restaurar el vídeo.";
+        for (const attempt of attempts) {
+          const post = () =>
+            fetch(`${xaiApi()}/videos/edits`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${key}`,
+              },
+              body: JSON.stringify({
+                model: attempt.model,
+                prompt: data.prompt,
+                video: { url: videoUrl },
+                ...attempt.extra,
+              }),
+              signal: AbortSignal.timeout(90_000),
+            });
 
-      let res: Response;
-      try {
-        res = await post();
-        if (res.status === 429 || res.status === 503) {
-          await new Promise((r) => setTimeout(r, 1600));
-          res = await post();
+          let res: Response;
+          try {
+            res = await post();
+            if (res.status === 429 || res.status === 503) {
+              await new Promise((r) => setTimeout(r, 1600));
+              res = await post();
+            }
+          } catch {
+            lastError = "Tiempo de espera agotado. Inténtalo de nuevo.";
+            continue;
+          }
+
+          if (res.ok) {
+            const json = (await res.json()) as { request_id?: string; id?: string };
+            const requestId = json.request_id ?? json.id;
+            if (requestId) {
+              const used =
+                "resolution" in attempt.extra
+                  ? data.resolution
+                  : data.resolution === "1080p"
+                    ? "720p"
+                    : data.resolution;
+              return { ok: true, requestId, resolution: used };
+            }
+            lastError = "No se pudo restaurar el vídeo.";
+            continue;
+          }
+
+          lastError = await readError(res);
+          if (res.status === 400 || res.status === 404 || res.status === 422) continue;
+          return { ok: false, error: lastError };
         }
-      } catch {
-        lastError = "Tiempo de espera agotado. Inténtalo de nuevo.";
-        continue;
-      }
 
-      if (res.ok) {
-        const json = (await res.json()) as { request_id?: string; id?: string };
-        const requestId = json.request_id ?? json.id;
-        if (requestId) {
-          const used =
-            "resolution" in attempt.extra
-              ? data.resolution
-              : data.resolution === "1080p"
-                ? "720p"
-                : data.resolution;
-          return { ok: true, requestId, resolution: used };
-        }
-        lastError = "No se pudo restaurar el vídeo.";
-        continue;
-      }
-
-      lastError = await readError(res);
-      if (res.status === 400 || res.status === 404 || res.status === 422) continue;
-      return { ok: false, error: lastError };
-    }
-
-    return { ok: false, error: lastError };
-  });
+        return { ok: false, error: lastError };
+      });
+    },
+  );
 
 export const pollVideo = createServerFn({ method: "POST" })
   .validator((input) => pollInput.parse(input))
@@ -463,12 +478,12 @@ export const pollVideo = createServerFn({ method: "POST" })
     async ({
       data,
     }): Promise<AiResult<{ status: "pending" | "done"; progress: number; dataUrl?: string }>> => {
-      const key = apiKey();
+      const key = xaiKey();
       if (!key) return { ok: false, error: "La IA no está disponible ahora." };
 
       let res: Response;
       try {
-        res = await fetch(`${XAI}/videos/${encodeURIComponent(data.requestId)}`, {
+        res = await fetch(`${xaiApi()}/videos/${encodeURIComponent(data.requestId)}`, {
           headers: { Authorization: `Bearer ${key}` },
           signal: AbortSignal.timeout(20_000),
         });
@@ -494,13 +509,10 @@ export const pollVideo = createServerFn({ method: "POST" })
 
       const status = (json.status ?? "pending").toLowerCase();
       if (status === "failed" || status === "expired" || status === "error") {
-        const msg =
-          typeof json.error === "string" ? json.error : json.error?.message;
+        const msg = typeof json.error === "string" ? json.error : json.error?.message;
         return {
           ok: false,
-          error: msg
-            ? friendlyError(400, msg)
-            : "El vídeo no se pudo generar. Prueba otro prompt.",
+          error: msg ? friendlyError(400, msg) : "El vídeo no se pudo generar. Prueba otro prompt.",
         };
       }
 
@@ -521,94 +533,98 @@ export const pollVideo = createServerFn({ method: "POST" })
 export const enhancePrompt = createServerFn({ method: "POST" })
   .validator((input) => enhanceInput.parse(input))
   .handler(async ({ data }): Promise<AiResult<{ prompt: string }>> => {
-    const key = apiKey();
+    const key = xaiKey();
     if (!key) return { ok: false, error: "La IA no está disponible ahora." };
 
-    let res: Response;
-    try {
-      res = await fetch(`${XAI}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          model: "grok-4.5",
-          max_tokens: 140,
-          temperature: 0.7,
-          messages: [
-            {
-              role: "system",
-              content:
-                "Reescribe el prompt de generación visual para que sea más concreto: sujeto, acción, encuadre, luz y material. Conserva la intención y el idioma original. Devuelve SOLO el prompt, sin comillas ni explicación. Máximo 70 palabras.",
-            },
-            { role: "user", content: data.prompt },
-          ],
-        }),
-        signal: AbortSignal.timeout(25_000),
-      });
-    } catch {
-      return { ok: false, error: "No se pudo mejorar el prompt." };
-    }
+    return withGenerationQuota("text", async () => {
+      let res: Response;
+      try {
+        res = await fetch(`${xaiApi()}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${key}`,
+          },
+          body: JSON.stringify({
+            model: "grok-4.5",
+            max_tokens: 140,
+            temperature: 0.7,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "Reescribe el prompt de generación visual para que sea más concreto: sujeto, acción, encuadre, luz y material. Conserva la intención y el idioma original. Devuelve SOLO el prompt, sin comillas ni explicación. Máximo 70 palabras.",
+              },
+              { role: "user", content: data.prompt },
+            ],
+          }),
+          signal: AbortSignal.timeout(25_000),
+        });
+      } catch {
+        return { ok: false, error: "No se pudo mejorar el prompt." };
+      }
 
-    if (!res.ok) return { ok: false, error: await readError(res) };
+      if (!res.ok) return { ok: false, error: await readError(res) };
 
-    const json = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const text = json.choices?.[0]?.message?.content?.trim() ?? "";
-    if (!text) return { ok: false, error: "No se obtuvo un prompt mejorado." };
-    return { ok: true, prompt: text.replace(/^["']|["']$/g, "").slice(0, 1500) };
+      const json = (await res.json()) as {
+        choices?: { message?: { content?: string } }[];
+      };
+      const text = json.choices?.[0]?.message?.content?.trim() ?? "";
+      if (!text) return { ok: false, error: "No se obtuvo un prompt mejorado." };
+      return { ok: true, prompt: text.replace(/^["']|["']$/g, "").slice(0, 1500) };
+    });
   });
 
 export const suggestShots = createServerFn({ method: "POST" })
   .validator((input) => shotsInput.parse(input))
   .handler(async ({ data }): Promise<AiResult<{ shots: Omit<ShotSuggestion, "id">[] }>> => {
-    const key = apiKey();
+    const key = xaiKey();
     if (!key) return { ok: false, error: "La IA no está disponible ahora." };
 
-    const medium = data.kind === "video" ? "vídeo" : "imagen fija";
+    return withGenerationQuota("text", async () => {
+      const medium = data.kind === "video" ? "vídeo" : "imagen fija";
 
-    let res: Response;
-    try {
-      res = await fetch(`${XAI}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          model: "grok-4.5",
-          max_tokens: 420,
-          temperature: 0.8,
-          response_format: { type: "json_object" },
-          messages: [
-            {
-              role: "system",
-              content:
-                "Eres director de fotografía. Dado un prompt visual, propone exactamente 4 tomas alternativas de la MISMA escena: distinto encuadre, óptica o momento del día. Conserva sujeto e intención. No copies el prompt original. No añadas estilo genérico (cinematográfico, analógico, editorial): el usuario ya elige estilo aparte. Céntrate en sujeto, encuadre, óptica, luz y momento. Idioma del prompt original. Responde SOLO JSON: {\"shots\":[{\"label\":\"...\",\"lens\":\"...\",\"prompt\":\"...\"}]}. label: 2-4 palabras (Plano detalle, Contrapicado, Hora azul…). lens: óptica o tipo de plano (85 mm, 24 mm, plano americano). prompt: descripción completa, máximo 55 palabras.",
-            },
-            {
-              role: "user",
-              content: `Medio: ${medium}. Prompt:\n${data.prompt}`,
-            },
-          ],
-        }),
-        signal: AbortSignal.timeout(25_000),
-      });
-    } catch {
-      return { ok: false, error: "No se pudieron sugerir tomas." };
-    }
+      let res: Response;
+      try {
+        res = await fetch(`${xaiApi()}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${key}`,
+          },
+          body: JSON.stringify({
+            model: "grok-4.5",
+            max_tokens: 420,
+            temperature: 0.8,
+            response_format: { type: "json_object" },
+            messages: [
+              {
+                role: "system",
+                content:
+                  'Eres director de fotografía. Dado un prompt visual, propone exactamente 4 tomas alternativas de la MISMA escena: distinto encuadre, óptica o momento del día. Conserva sujeto e intención. No copies el prompt original. No añadas estilo genérico (cinematográfico, analógico, editorial): el usuario ya elige estilo aparte. Céntrate en sujeto, encuadre, óptica, luz y momento. Idioma del prompt original. Responde SOLO JSON: {"shots":[{"label":"...","lens":"...","prompt":"..."}]}. label: 2-4 palabras (Plano detalle, Contrapicado, Hora azul…). lens: óptica o tipo de plano (85 mm, 24 mm, plano americano). prompt: descripción completa, máximo 55 palabras.',
+              },
+              {
+                role: "user",
+                content: `Medio: ${medium}. Prompt:\n${data.prompt}`,
+              },
+            ],
+          }),
+          signal: AbortSignal.timeout(25_000),
+        });
+      } catch {
+        return { ok: false, error: "No se pudieron sugerir tomas." };
+      }
 
-    if (!res.ok) return { ok: false, error: await readError(res) };
+      if (!res.ok) return { ok: false, error: await readError(res) };
 
-    const json = (await res.json()) as {
-      choices?: { message?: { content?: string } }[];
-    };
-    const text = json.choices?.[0]?.message?.content?.trim() ?? "";
-    const shots = parseShotPayload(text);
-    if (shots.length < 2) {
-      return { ok: false, error: "No se obtuvieron tomas útiles. Inténtalo de nuevo." };
-    }
-    return { ok: true, shots };
+      const json = (await res.json()) as {
+        choices?: { message?: { content?: string } }[];
+      };
+      const text = json.choices?.[0]?.message?.content?.trim() ?? "";
+      const shots = parseShotPayload(text);
+      if (shots.length < 2) {
+        return { ok: false, error: "No se obtuvieron tomas útiles. Inténtalo de nuevo." };
+      }
+      return { ok: true, shots };
+    });
   });

@@ -142,6 +142,73 @@ function authPopupPlugin(): Plugin {
   };
 }
 
+/**
+ * Same site-password gate as server/middleware/00-site-gate.ts, for `vite dev`
+ * (Nitro middleware only runs on build/preview).
+ */
+function siteGateDevPlugin(): Plugin {
+  return {
+    name: "lumen-site-gate-dev",
+    apply: "serve",
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        try {
+          const { handleSiteGateRequest } = (await server.ssrLoadModule(
+            "/src/lib/site-gate.server.ts",
+          )) as { handleSiteGateRequest: (request: Request) => Promise<Response | null> };
+          const host = String(
+            req.headers["x-forwarded-host"] ?? req.headers.host ?? "127.0.0.1:8080",
+          );
+          const proto = String(
+            req.headers["x-forwarded-proto"] ??
+              ((req.socket as { encrypted?: boolean } | undefined)?.encrypted ? "https" : "http"),
+          );
+          const headers = new Headers();
+          for (const [key, value] of Object.entries(req.headers)) {
+            if (value === undefined) continue;
+            if (Array.isArray(value)) {
+              for (const v of value) headers.append(key, v);
+            } else {
+              headers.set(key, value);
+            }
+          }
+          const method = (req.method ?? "GET").toUpperCase();
+          const url = `${proto}://${host}${req.url ?? "/"}`;
+          const body =
+            method === "GET" || method === "HEAD" || method === "OPTIONS"
+              ? undefined
+              : new ReadableStream({
+                  start(controller) {
+                    req.on("data", (chunk) => controller.enqueue(chunk));
+                    req.on("end", () => controller.close());
+                    req.on("error", (err) => controller.error(err));
+                  },
+                });
+          const request = new Request(url, {
+            method,
+            headers,
+            body,
+            ...(body ? { duplex: "half" } : {}),
+          } as RequestInit);
+          const blocked = await handleSiteGateRequest(request);
+          if (!blocked) {
+            next();
+            return;
+          }
+          res.statusCode = blocked.status;
+          blocked.headers.forEach((value, key) => {
+            res.setHeader(key, value);
+          });
+          res.end(Buffer.from(await blocked.arrayBuffer()));
+        } catch (err) {
+          console.error("[lumen] site gate failed:", err);
+          next(err);
+        }
+      });
+    },
+  };
+}
+
 // `0.0.0.0:8080` is the live-preview contract — don't change host/port.
 // The dev server starts once `src/router.tsx` and `src/routes/` exist — see
 // AGENTS.md § "First scaffold".
@@ -165,6 +232,7 @@ export default defineConfig(({ command, isPreview }) => ({
     pgliteBootstrapPlugin(),
     // Before tanstackStart so /auth/popup never falls through to the SPA.
     authPopupPlugin(),
+    siteGateDevPlugin(),
     // Dev-only /__app-env, read by scripts/check-auth-invariant.mjs.
     appEnvPlugin(),
     // PWA head + ?install=1 tutorial page; runs before Start/Nitro.
@@ -179,7 +247,10 @@ export default defineConfig(({ command, isPreview }) => ({
     ...(command === "build" || isPreview
       ? [
           nitro({
-            preset: "vercel",
+            // GitHub Pages CI sets GH_PAGES_BASE and still expects the Vercel
+            // static output at .vercel/output/static. A real host needs a Node
+            // server so POST /_serverFn works (Pages returns 405).
+            preset: ghPagesBase ? "vercel" : process.env.NITRO_PRESET || "render_com",
             // Auto-registers server/middleware/* (the PWA install page +
             // manifest + head-tag middleware). Nitro v3 defaults serverDir to
             // false, so removing this silently unwires /?install=1 on deploys.
