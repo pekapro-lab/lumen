@@ -24,6 +24,6 @@ services:
       - key: NITRO_PRESET
         value: render_com
       - key: NODE_VERSION
-        value: "22"
+        value: "24"
       - key: HOST
         value: "0.0.0.0"
