@@ -69,7 +69,7 @@
     "react-dom": "^19.3.1",
     "react-hook-form": "^7.92.0",
     "react-resizable-panels": "^4.27.0",
-    "recharts": "^2.15.4",
+    "recharts": "^3.11.3",
     "sonner": "^2.0.8",
     "stripe": "^22.6.2",
     "tailwind-merge": "^3.7.3",
