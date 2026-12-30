@@ -8,7 +8,7 @@
 #   ALLOWED_EMAILS         comma-separated; empty rejects all new accounts
 #   DAILY_GENERATION_LIMIT default 20 (image+video+text, Europe/Madrid day)
 #   DAILY_VIDEO_LIMIT      default 5 (video is more expensive)
-#   XAI_API_KEY            paid xAI credit
+#   XAI_API_KEY            paid xAI credit (without it generation returns "La IA no está disponible")
 #   DATABASE_URL           Neon recommended so the daily cap survives sleep
 #   STRIPE_* / BETTER_AUTH_* / GROK_AUTH_*  optional
 #
@@ -20,10 +20,11 @@ services:
     autoDeployTrigger: "off"
     buildCommand: npm ci && npm run build
     startCommand: npm start
+    healthCheckPath: /api/health
     envVars:
       - key: NITRO_PRESET
         value: render_com
       - key: NODE_VERSION
-        value: "24"
+        value: "22"
       - key: HOST
         value: "0.0.0.0"
